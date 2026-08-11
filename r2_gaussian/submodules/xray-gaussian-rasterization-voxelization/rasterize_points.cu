@@ -42,6 +42,7 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& campos,
 	const bool prefiltered,
 	const int mode,  // Scanner mode (0: parallel beam, 1: cone beam)
+	const bool focus,
 	const bool debug)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
@@ -89,6 +90,7 @@ RasterizeGaussiansCUDA(
 		tan_fovy,
 		prefiltered,
 		mode,
+		focus,
 		out_color.contiguous().data<float>(),
 		radii.contiguous().data<int>(),
 		debug);
@@ -115,6 +117,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
 	const int mode,
+	const bool focus,
 	const bool debug) 
 {
   const int P = means3D.size(0);
@@ -158,6 +161,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dscales.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),
 	  mode,
+	  focus,
 	  debug);
   }
   return std::make_tuple(dL_dmeans2D, dL_dopacity, dL_dmu, dL_dmeans3D, dL_dcov3D, dL_dscales, dL_drotations);
@@ -183,4 +187,3 @@ torch::Tensor markVisible(
   
   return present;
 }
-

@@ -15,7 +15,11 @@ sys.path.append("./")
 from r2_gaussian.utils.ct_utils import get_geometry_tigre, recon_volume
 from r2_gaussian.arguments import ParamGroup, ModelParams, PipelineParams
 from r2_gaussian.utils.plot_utils import show_one_volume, show_two_volume
-from r2_gaussian.gaussian import GaussianModel, query, initialize_gaussian
+from r2_gaussian.gaussian import (
+    GaussianModel,
+    query_chunked,
+    initialize_gaussian,
+)
 from r2_gaussian.utils.image_utils import metric_vol
 from r2_gaussian.dataset import Scene
 from r2_gaussian.utils.general_utils import t2a
@@ -90,6 +94,45 @@ def init_pcd(
     print(f"Initialization saved in {save_path}.")
 
 
+def init_pcd_from_zstack(
+    volume, scanner_cfg, args: InitParams, save_path, excluded_slices=None
+):
+    """Initialize slice-imaging Gaussians directly from an XYZ volume.
+
+    Tomographic FDK is not meaningful for a measured z-stack: every voxel is
+    already observed by a focal slice.  Sample occupied voxel centers and use
+    their normalized slice intensity as the initial Gaussian coefficient.
+    """
+    volume_for_init = volume.copy()
+    if excluded_slices:
+        volume_for_init[:, :, excluded_slices] = 0
+    valid_indices = np.argwhere(volume_for_init > args.density_thresh)
+    if valid_indices.shape[0] < args.n_points:
+        raise ValueError(
+            f"Only {valid_indices.shape[0]} z-stack voxels exceed "
+            f"--density_thresh={args.density_thresh}, fewer than "
+            f"--n_points={args.n_points}"
+        )
+    sampled_indices = valid_indices[
+        np.random.choice(valid_indices.shape[0], args.n_points, replace=False)
+    ]
+    d_voxel = np.asarray(scanner_cfg["dVoxel"], dtype=np.float32)
+    s_voxel = np.asarray(scanner_cfg["sVoxel"], dtype=np.float32)
+    origin = np.asarray(scanner_cfg["offOrigin"], dtype=np.float32)
+    sampled_positions = (
+        (sampled_indices.astype(np.float32) + 0.5) * d_voxel
+        - 0.5 * s_voxel
+        + origin
+    )
+    sampled_densities = volume_for_init[tuple(sampled_indices.T)].astype(np.float32)
+    sampled_densities *= args.density_rescale
+    output = np.concatenate(
+        [sampled_positions, sampled_densities[:, None]], axis=-1
+    ).astype(np.float32)
+    np.save(save_path, output)
+    print(f"Z-stack initialization saved in {save_path}.")
+
+
 def main(
     args, init_args: InitParams, model_args: ModelParams, pipe_args: PipelineParams
 ):
@@ -97,13 +140,7 @@ def main(
     data_path = args.data
     model_args.source_path = data_path
     scene = Scene(model_args, False)  #! Here we scale the scene to [-1,1]^3 space.
-    train_cameras = scene.getTrainCameras()
-    projs_train = np.concatenate(
-        [t2a(cam.original_image) for cam in train_cameras], axis=0
-    )
-    angles_train = np.stack([t2a(cam.angle) for cam in train_cameras], axis=0)
     scanner_cfg = scene.scanner_cfg
-    geo = get_geometry_tigre(scanner_cfg)
 
     save_path = args.output
     if not save_path:
@@ -122,14 +159,41 @@ def main(
     ), f"Initialization file {save_path} exists! Delete it first."
     os.makedirs(osp.dirname(save_path), exist_ok=True)
 
-    init_pcd(
-        projs=projs_train,
-        angles=angles_train,
-        geo=geo,
-        scanner_cfg=scanner_cfg,
-        args=init_args,
-        save_path=save_path,
-    )
+    if scene.is_zstack:
+        init_pcd_from_zstack(
+            t2a(scene.vol_gt),
+            scanner_cfg,
+            init_args,
+            save_path,
+            scene.heldout_slice_indices,
+        )
+        with open(save_path + ".json", "w") as handle:
+            json.dump(
+                {
+                    "zstack_holdout": model_args.zstack_holdout,
+                    "zstack_holdout_offset": model_args.zstack_holdout_offset,
+                    "excluded_slices": scene.heldout_slice_indices,
+                },
+                handle,
+                indent=2,
+            )
+    else:
+        train_cameras = scene.getTrainCameras()
+        projs_train = np.concatenate(
+            [t2a(cam.original_image) for cam in train_cameras], axis=0
+        )
+        angles_train = np.stack(
+            [t2a(cam.angle) for cam in train_cameras], axis=0
+        )
+        geo = get_geometry_tigre(scanner_cfg)
+        init_pcd(
+            projs=projs_train,
+            angles=angles_train,
+            geo=geo,
+            scanner_cfg=scanner_cfg,
+            args=init_args,
+            save_path=save_path,
+        )
 
     # Evaluate using ground truth volume (for debug only)
     if args.evaluate:
@@ -144,7 +208,7 @@ def main(
                 )
             gaussians = GaussianModel(scale_bound)
             initialize_gaussian(gaussians, model_args, None)
-            vol_pred = query(
+            vol_pred = query_chunked(
                 gaussians,
                 scanner_cfg["offOrigin"],
                 scanner_cfg["nVoxel"],

@@ -51,6 +51,7 @@ namespace CudaRasterizer
 			const float tan_fovx, float tan_fovy,
 			const bool prefiltered,
 			const int mode,
+			const bool focus,
 			float* out_color,
 			int* radii = nullptr,
 			bool debug = false);
@@ -81,6 +82,7 @@ namespace CudaRasterizer
 			float* dL_dscale,
 			float* dL_drot,
 			const int mode,
+			const bool focus,
 			bool debug);
 	};
 

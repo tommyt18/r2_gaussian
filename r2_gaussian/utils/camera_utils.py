@@ -31,6 +31,9 @@ def loadCam(args, id, cam_info):
         image=gt_image,
         image_name=cam_info.image_name,
         uid=id,
+        focal_depth=cam_info.focal_depth,
+        focus_sigma=cam_info.focus_sigma,
+        is_zstack=cam_info.is_zstack,
         data_device=args.data_device,
     )
 

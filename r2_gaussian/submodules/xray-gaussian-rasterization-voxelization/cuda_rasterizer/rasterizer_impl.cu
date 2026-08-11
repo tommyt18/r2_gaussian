@@ -211,6 +211,7 @@ int CudaRasterizer::Rasterizer::forward(
 	const float tan_fovx, float tan_fovy,
 	const bool prefiltered,
 	const int mode,
+	const bool focus,
 	float* out_color,
 	int* radii,
 	bool debug)
@@ -262,9 +263,10 @@ int CudaRasterizer::Rasterizer::forward(
 		geomState.conic_opacity,
 		geomState.mus,
 		tile_grid,
-		geomState.tiles_touched,
-		prefiltered,
-		mode
+			geomState.tiles_touched,
+			prefiltered,
+			mode,
+			focus
 	), debug)
 	
 
@@ -358,6 +360,7 @@ void CudaRasterizer::Rasterizer::backward(
 	float* dL_dscale,
 	float* dL_drot,
 	const int mode,
+	const bool focus,
 	bool debug)
 {
 	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
@@ -416,6 +419,7 @@ void CudaRasterizer::Rasterizer::backward(
 		(glm::vec3*)dL_dmean3D,
 		dL_dcov3D,
 		(glm::vec3*)dL_dscale,
-		(glm::vec4*)dL_drot,
-		mode), debug)
+			(glm::vec4*)dL_drot,
+			mode,
+			focus), debug)
 }

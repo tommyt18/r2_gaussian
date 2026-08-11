@@ -31,6 +31,9 @@ class Camera(nn.Module):
         image,
         image_name,
         uid,
+        focal_depth=None,
+        focus_sigma=None,
+        is_zstack=False,
         trans=np.array([0.0, 0.0, 0.0]),
         scale=1.0,
         data_device="cuda",
@@ -46,6 +49,9 @@ class Camera(nn.Module):
         self.FoVy = FoVy
         self.mode = mode
         self.image_name = image_name
+        self.focal_depth = focal_depth
+        self.focus_sigma = focus_sigma
+        self.is_zstack = is_zstack
 
         try:
             self.data_device = torch.device(data_device)

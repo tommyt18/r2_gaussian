@@ -21,7 +21,13 @@ import yaml
 
 sys.path.append("./")
 from r2_gaussian.arguments import ModelParams, OptimizationParams, PipelineParams
-from r2_gaussian.gaussian import GaussianModel, render, query, initialize_gaussian
+from r2_gaussian.gaussian import (
+    GaussianModel,
+    render,
+    query,
+    query_chunked,
+    initialize_gaussian,
+)
 from r2_gaussian.utils.general_utils import safe_state
 from r2_gaussian.utils.cfg_utils import load_config
 from r2_gaussian.utils.log_utils import prepare_output_and_logger
@@ -48,7 +54,7 @@ def training(
 
     # Set up some parameters
     scanner_cfg = scene.scanner_cfg
-    bbox = scene.bbox
+    bbox = scene.bbox.to(device="cuda")
     volume_to_world = max(scanner_cfg["sVoxel"])
     max_scale = opt.max_scale * volume_to_world if opt.max_scale else None
     densify_scale_threshold = (
@@ -59,7 +65,7 @@ def training(
     scale_bound = None
     if dataset.scale_min > 0 and dataset.scale_max > 0:
         scale_bound = np.array([dataset.scale_min, dataset.scale_max]) * volume_to_world
-    queryfunc = lambda x: query(
+    queryfunc = lambda x: query_chunked(
         x,
         scanner_cfg["offOrigin"],
         scanner_cfg["nVoxel"],
@@ -79,11 +85,23 @@ def training(
 
     # Set up loss
     use_tv = opt.lambda_tv > 0
+    use_vol = scene.is_zstack and opt.lambda_vol > 0
+    use_local_volume = use_tv or use_vol
     if use_tv:
         print("Use total variation loss")
+    if use_vol:
+        print("Use measured z-stack volume consistency loss")
+    if use_local_volume:
         tv_vol_size = opt.tv_vol_size
-        tv_vol_nVoxel = torch.tensor([tv_vol_size, tv_vol_size, tv_vol_size])
-        tv_vol_sVoxel = torch.tensor(scanner_cfg["dVoxel"]) * tv_vol_nVoxel
+        tv_vol_size = min(tv_vol_size, *scanner_cfg["nVoxel"])
+        tv_vol_nVoxel = torch.tensor(
+            [tv_vol_size, tv_vol_size, tv_vol_size], dtype=torch.long
+        )
+        voxel_size = torch.tensor(scanner_cfg["dVoxel"], device="cuda")
+        tv_vol_sVoxel = voxel_size * tv_vol_nVoxel.to(device="cuda")
+        full_nVoxel = torch.tensor(
+            scanner_cfg["nVoxel"], dtype=torch.long, device="cuda"
+        )
 
     # Train
     iter_start = torch.cuda.Event(enable_timing=True)
@@ -124,12 +142,16 @@ def training(
             loss_dssim = 1.0 - ssim(image, gt_image)
             loss["dssim"] = loss_dssim
             loss["total"] = loss["total"] + opt.lambda_dssim * loss_dssim
-        # 3D TV loss
-        if use_tv:
-            # Randomly get the tiny volume center
-            tv_vol_center = (bbox[0] + tv_vol_sVoxel / 2) + (
-                bbox[1] - tv_vol_sVoxel - bbox[0]
-            ) * torch.rand(3)
+        # Local voxel supervision/regularization.  For z-stacks, align the
+        # queried patch exactly to the measured XYZ volume indices.
+        if use_local_volume:
+            max_start = full_nVoxel - tv_vol_nVoxel.to(device="cuda")
+            patch_start = torch.floor(
+                torch.rand(3, device="cuda") * (max_start + 1)
+            ).to(torch.long)
+            tv_vol_center = bbox[0] + (
+                patch_start + tv_vol_nVoxel.to(device="cuda") / 2
+            ) * voxel_size
             vol_pred = query(
                 gaussians,
                 tv_vol_center,
@@ -137,6 +159,27 @@ def training(
                 tv_vol_sVoxel,
                 pipe,
             )["vol"]
+        if use_vol:
+            x0, y0, z0 = (int(value) for value in patch_start.tolist())
+            size = tv_vol_size
+            vol_target = scene.vol_gt[
+                x0 : x0 + size, y0 : y0 + size, z0 : z0 + size
+            ]
+            if scene.heldout_slice_indices:
+                patch_z = torch.arange(z0, z0 + size, device="cuda")
+                heldout_z = torch.tensor(
+                    scene.heldout_slice_indices, device="cuda"
+                )
+                supervised_z = ~torch.isin(patch_z, heldout_z)
+                loss_vol = l1_loss(
+                    vol_pred[:, :, supervised_z],
+                    vol_target[:, :, supervised_z],
+                )
+            else:
+                loss_vol = l1_loss(vol_pred, vol_target)
+            loss["vol"] = loss_vol
+            loss["total"] = loss["total"] + opt.lambda_vol * loss_vol
+        if use_tv:
             loss_tv = tv_3d_loss(vol_pred, reduction="mean")
             loss["tv"] = loss_tv
             loss["total"] = loss["total"] + opt.lambda_tv * loss_tv
@@ -280,13 +323,23 @@ def training_report(
                         )
                 images = torch.concat(images, 0).permute(1, 2, 0)
                 gt_images = torch.concat(gt_images, 0).permute(1, 2, 0)
-                psnr_2d, psnr_2d_projs = metric_proj(gt_images, images, "psnr")
-                ssim_2d, ssim_2d_projs = metric_proj(gt_images, images, "ssim")
+                normalize_slices = not scene.is_zstack
+                psnr_2d, psnr_2d_projs = metric_proj(
+                    gt_images, images, "psnr", normalize=normalize_slices
+                )
+                ssim_2d, ssim_2d_projs = metric_proj(
+                    gt_images, images, "ssim", normalize=normalize_slices
+                )
                 eval_dict_2d = {
                     "psnr_2d": psnr_2d,
                     "ssim_2d": ssim_2d,
                     "psnr_2d_projs": psnr_2d_projs,
                     "ssim_2d_projs": ssim_2d_projs,
+                    "gt_min": float(gt_images.min()),
+                    "gt_max": float(gt_images.max()),
+                    "pred_min": float(images.min()),
+                    "pred_max": float(images.max()),
+                    "normalized_per_slice": normalize_slices,
                 }
                 with open(
                     osp.join(eval_save_path, f"eval2d_{config['name']}.yml"),
@@ -323,7 +376,29 @@ def training_report(
             "ssim_3d_x": ssim_3d_axis[0],
             "ssim_3d_y": ssim_3d_axis[1],
             "ssim_3d_z": ssim_3d_axis[2],
+            "gt_min": float(vol_gt.min()),
+            "gt_max": float(vol_gt.max()),
+            "pred_min": float(vol_pred.min()),
+            "pred_max": float(vol_pred.max()),
+            "mse_3d": float(torch.mean((vol_gt - vol_pred) ** 2)),
+            "pred_outside_01_fraction": float(
+                ((vol_pred < 0) | (vol_pred > 1)).float().mean()
+            ),
         }
+        if scene.heldout_slice_indices:
+            heldout_gt = vol_gt[:, :, scene.heldout_slice_indices]
+            heldout_pred = vol_pred[:, :, scene.heldout_slice_indices]
+            heldout_psnr, _ = metric_vol(heldout_gt, heldout_pred, "psnr")
+            heldout_ssim, _ = metric_vol(heldout_gt, heldout_pred, "ssim")
+            eval_dict.update(
+                {
+                    "heldout_z_indices": scene.heldout_slice_indices,
+                    "psnr_3d_heldout_z": heldout_psnr,
+                    "ssim_3d_heldout_z": heldout_ssim,
+                    "pred_heldout_min": float(heldout_pred.min()),
+                    "pred_heldout_max": float(heldout_pred.max()),
+                }
+            )
         with open(osp.join(eval_save_path, "eval3d.yml"), "w") as f:
             yaml.dump(eval_dict, f, default_flow_style=False, sort_keys=False)
         if tb_writer:
@@ -351,7 +426,10 @@ def training_report(
             tb_writer.add_scalar("reconstruction/psnr_3d", psnr_3d, iteration)
             tb_writer.add_scalar("reconstruction/ssim_3d", ssim_3d, iteration)
         tqdm.write(
-            f"[ITER {iteration}] Evaluating: psnr3d {psnr_3d:.3f}, ssim3d {ssim_3d:.3f}, psnr2d {psnr_2d:.3f}, ssim2d {ssim_2d:.3f}"
+            f"[ITER {iteration}] Evaluating: psnr3d {psnr_3d:.3f}, "
+            f"ssim3d {ssim_3d:.3f}, psnr2d {psnr_2d:.3f}, "
+            f"ssim2d {ssim_2d:.3f}, pred3d "
+            f"[{vol_pred.min().item():.3g}, {vol_pred.max().item():.3g}]"
         )
 
         # Record other metrics

@@ -91,7 +91,7 @@ def psnr(img1, img2, mask=None, pixel_max=1.0):
 def metric_vol(img1, img2, metric="psnr", pixel_max=1.0):
     """Metrics for volume. img1 must be GT."""
     assert metric in ["psnr", "ssim"]
-    if isinstance(img2, np.ndarray):
+    if isinstance(img1, np.ndarray):
         img1 = torch.from_numpy(img1.copy())
     if isinstance(img2, np.ndarray):
         img2 = torch.from_numpy(img2.copy())
@@ -133,7 +133,9 @@ def metric_vol(img1, img2, metric="psnr", pixel_max=1.0):
 
 
 @torch.no_grad()
-def metric_proj(img1, img2, metric="psnr", axis=2, pixel_max=1.0):
+def metric_proj(
+    img1, img2, metric="psnr", axis=2, pixel_max=1.0, normalize=True
+):
     """Metrics for projection
 
     Args:
@@ -164,8 +166,11 @@ def metric_proj(img1, img2, metric="psnr", axis=2, pixel_max=1.0):
         else:
             raise NotImplementedError
         if slice1.max() > 0:
-            slice1 = slice1 / slice1.max()
-            slice2 = slice2 / slice2.max()
+            if normalize:
+                slice1 = slice1 / slice1.max()
+                slice2_max = slice2.max()
+                if slice2_max > 0:
+                    slice2 = slice2 / slice2_max
             if metric == "psnr":
                 result = psnr(
                     slice1[None, None], slice2[None, None], pixel_max=pixel_max

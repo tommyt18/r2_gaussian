@@ -2,6 +2,7 @@ import os
 import sys
 import os.path as osp
 import numpy as np
+import json
 
 sys.path.append("./")
 from r2_gaussian.gaussian.gaussian_model import GaussianModel
@@ -40,6 +41,27 @@ def initialize_gaussian(gaussians: GaussianModel, args: ModelParams, loaded_iter
                 raise ValueError("Could not recognize scene type!")
         else:
             ply_path = args.ply_path
+
+        if getattr(args, "zstack_holdout", 0) > 1:
+            split_path = ply_path + ".json"
+            if not osp.exists(split_path):
+                raise ValueError(
+                    "A held-out z-stack run requires an initializer generated "
+                    "with the same --zstack_holdout settings. Regenerate the "
+                    f"initializer; missing {split_path}."
+                )
+            with open(split_path, "r") as handle:
+                split_info = json.load(handle)
+            stride = int(args.zstack_holdout)
+            expected = (stride, int(args.zstack_holdout_offset) % stride)
+            actual = (
+                int(split_info.get("zstack_holdout", 0)),
+                int(split_info.get("zstack_holdout_offset", 0)) % stride,
+            )
+            if actual != expected:
+                raise ValueError(
+                    f"Initializer holdout {actual} does not match requested {expected}."
+                )
 
         assert osp.exists(
             ply_path

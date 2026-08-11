@@ -74,7 +74,7 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 
 // Forward version of 2D covariance matrix computation
 // Section 6.2 EWA Volume Resampling Filter
-__device__ float4 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix, const int mode)
+__device__ float4 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix, const int mode, const bool focus)
 {
 	// The following models the steps outlined by equations 29
 	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
@@ -148,7 +148,14 @@ __device__ float4 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	float circ = hata * hatd * hatf + 2 * hatb * hatc * hate - hata * hate * hate - hatf * hatb * hatb - hatd * hatc * hatc;
 	float mu_square = 2 * M_PI * circ / diamond;
 	float mu = 0.0f;
-	if (mu_square > 0.0f){
+	if (focus && diamond > 0.0f)
+	{
+		// Focus rendering preserves R2-Gaussian's peak-density opacity.
+		// Axial PSF attenuation is applied by the differentiable PyTorch
+		// re-parameterization before rasterization.
+		mu = 1.0f;
+	}
+	else if (mu_square > 0.0f){
 		mu = sqrt(2 * M_PI * circ / diamond);  //TODO Sometimes mu_square becomes negative, may need to check why.
 	}
 
@@ -218,7 +225,8 @@ __global__ void preprocessCUDA(int P,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered,
-	const int mode
+	const int mode,
+	const bool focus
 	)
 {
 	auto idx = cg::this_grid().thread_rank(); //idx
@@ -232,8 +240,22 @@ __global__ void preprocessCUDA(int P,
 
 	// Perform near culling, quit if outside.
 	float3 p_view;
-	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+	if (focus)
+	{
+		// A z-stack is centered on its focal planes and legitimately spans
+		// negative and positive camera-space z.  The CT near-plane test is
+		// therefore not applicable to focus rendering.
+		float3 point = {
+			orig_points[3 * idx],
+			orig_points[3 * idx + 1],
+			orig_points[3 * idx + 2]
+		};
+		p_view = transformPoint4x3(point, viewmatrix);
+	}
+	else if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+	{
 		return;
+	}
 
 	// Transform point by projecting
 	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
@@ -255,7 +277,7 @@ __global__ void preprocessCUDA(int P,
 	}
 
 	// Compute 2D screen-space covariance matrix
-	float4 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix, mode);
+	float4 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix, mode, focus);
 
 	// Invert covariance (EWA algorithm)
 	float det = (cov.x * cov.z - cov.y * cov.y);
@@ -440,7 +462,8 @@ void FORWARD::preprocess(int P,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered,
-	const int mode
+	const int mode,
+	const bool focus
 	)
 {
 	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
@@ -465,7 +488,8 @@ void FORWARD::preprocess(int P,
 		mus,
 		grid,
 		tiles_touched,
-		prefiltered,
-		mode
-		);
+			prefiltered,
+			mode,
+			focus
+			);
 }

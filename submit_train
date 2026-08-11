@@ -1,0 +1,41 @@
+#!/bin/bash
+
+#SBATCH -J r2-ri
+#SBATCH -p gpu-interactive
+#SBATCH -o filename_%j.txt
+#SBATCH -e filename_%j.err
+#SBATCH --gpus=1 
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=1
+#SBATCH --time=02:00:00
+#SBATCH --mem=16G
+#SBATCH -A r02307
+
+source ~/miniconda3/etc/profile.d/conda.sh
+
+conda activate r2_gaussian
+
+# Conda activation scripts may inspect unset variables, so enable strict
+# unset-variable checking only after the environment has been activated.
+set -euo pipefail
+
+init_path=data/real_dataset/RI/init_RI_holdout4.npy
+
+if [[ -f "$init_path" && ! -f "${init_path}.json" ]]; then
+  echo "Missing ${init_path}.json; remove or rename the incomplete initializer."
+  exit 1
+elif [[ ! -f "$init_path" ]]; then
+  srun python initialize_pcd.py \
+    --data data/real_dataset/RI \
+    --output "$init_path" \
+    --n_points 100000 \
+    --zstack_holdout 4 \
+    --zstack_holdout_offset 0
+fi
+
+srun python -u train.py \
+  -s data/real_dataset/RI \
+  --ply_path "$init_path" \
+  --zstack_holdout 4 \
+  --zstack_holdout_offset 0

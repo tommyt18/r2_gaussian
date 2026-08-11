@@ -55,7 +55,8 @@ namespace BACKWARD
 		float* dL_dcov3D,
 		glm::vec3* dL_dscale,
 		glm::vec4* dL_drot,
-		const int mode);
+		const int mode,
+		const bool focus);
 }
 
 #endif

@@ -153,7 +153,8 @@ __global__ void computeCov2DCUDA(int P,
 	const float* dL_dmus,
 	float3* dL_dmeans,
 	float* dL_dcov,
-	const int mode)
+	const int mode,
+	const bool focus)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0))
@@ -235,7 +236,11 @@ __global__ void computeCov2DCUDA(int P,
 	float circ = hata * hatd * hatf + 2 * hatb * hatc * hate - hata * hate * hate - hatf * hatb * hatb - hatd * hatc * hatc;
 	float mu_square = 2 * M_PI * circ / diamond;
 	float mu = 0.0f;
-	if (mu_square > 0.0f){
+	if (focus && diamond > 0.0f)
+	{
+		mu = 1.0f;
+	}
+	else if (mu_square > 0.0f){
 		mu = sqrt(2 * M_PI * circ / diamond);
 	}
 	float pi_mu= M_PI / (mu + 0.0000001f);
@@ -248,12 +253,20 @@ __global__ void computeCov2DCUDA(int P,
 		dL_dhatd = denom2inv * (-hata * hata * dL_dconic.z + hata * hatb * dL_dconic.y + (denom - hata * hatd) * dL_dconic.x);  // We remove 2 here because in render we do not *0.5
 		dL_dhatb = denom2inv * (2 * hatb * hatd * dL_dconic.x - (denom + 2 * hatb * hatb) * dL_dconic.y + 2 * hata * hatb * dL_dconic.z);
 
-		dL_dhata += pi_mu * ((hatd * hatf - hate * hate) / diamond -  hatd * circ_diamond / diamond) * dL_dmu;
-		dL_dhatb += pi_mu * ((2 * hatc * hate - 2 * hatf * hatb) / diamond + 2 * hatb * circ_diamond / diamond) * dL_dmu;
-		dL_dhatc += pi_mu * ((2 * hatb * hate - 2 * hatd * hatc) / diamond) * dL_dmu;
-		dL_dhatd += pi_mu * ((hata * hatf - hatc * hatc) / diamond -  hata *circ_diamond / diamond) * dL_dmu;
-		dL_dhate += pi_mu * ((2 * hatb * hatc - 2 * hata * hate) / diamond) * dL_dmu;
-		dL_dhatf += pi_mu * ((hata * hatd - hatb * hatb) / diamond) * dL_dmu;
+		if (focus)
+		{
+			// mu is constant: covariance-dependent focus attenuation is
+			// differentiated through the PyTorch re-parameterization.
+		}
+		else
+		{
+			dL_dhata += pi_mu * ((hatd * hatf - hate * hate) / diamond -  hatd * circ_diamond / diamond) * dL_dmu;
+			dL_dhatb += pi_mu * ((2 * hatc * hate - 2 * hatf * hatb) / diamond + 2 * hatb * circ_diamond / diamond) * dL_dmu;
+			dL_dhatc += pi_mu * ((2 * hatb * hate - 2 * hatd * hatc) / diamond) * dL_dmu;
+			dL_dhatd += pi_mu * ((hata * hatf - hatc * hatc) / diamond -  hata *circ_diamond / diamond) * dL_dmu;
+			dL_dhate += pi_mu * ((2 * hatb * hatc - 2 * hata * hate) / diamond) * dL_dmu;
+			dL_dhatf += pi_mu * ((hata * hatd - hatb * hatb) / diamond) * dL_dmu;
+		}
 
 		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry
 		// dL_da
@@ -595,7 +608,8 @@ void BACKWARD::preprocess(
 	float* dL_dcov3D,
 	glm::vec3* dL_dscale,
 	glm::vec4* dL_drot,
-	const int mode)
+	const int mode,
+	const bool focus)
 {
 	// Propagate gradients for the path of 2D conic matrix computation. 
 	// Somewhat long, thus it is its own kernel rather than being part of 
@@ -615,7 +629,8 @@ void BACKWARD::preprocess(
 		dL_dmu,
 		(float3*)dL_dmean3D,
 		dL_dcov3D,
-		mode);
+		mode,
+		focus);
 
 	// Propagate gradients for remaining steps: finish 3D mean gradients,
 	// propagate color gradients to SH (if desireD), propagate 3D covariance
@@ -667,4 +682,3 @@ void BACKWARD::render(
 		dL_dmu
 		);
 }
-

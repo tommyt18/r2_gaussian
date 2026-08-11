@@ -52,6 +52,27 @@ class Scene:
         else:
             assert False, f"Could not recognize scene type: {args.source_path}."
 
+        self.heldout_slice_indices = []
+        if scene_info.scanner_cfg["mode"] == "slice" and args.zstack_holdout > 1:
+            stride = int(args.zstack_holdout)
+            offset = int(args.zstack_holdout_offset) % stride
+            original_train = scene_info.train_cameras
+            heldout = [cam for cam in original_train if cam.uid % stride == offset]
+            retained = [cam for cam in original_train if cam.uid % stride != offset]
+            if not heldout or not retained:
+                raise ValueError(
+                    f"Invalid z-stack holdout split: stride={stride}, offset={offset}"
+                )
+            scene_info = scene_info._replace(
+                train_cameras=retained,
+                test_cameras=list(scene_info.test_cameras) + heldout,
+            )
+            self.heldout_slice_indices = sorted(cam.uid for cam in heldout)
+            print(
+                f"Z-stack holdout: {len(retained)} train / {len(heldout)} test "
+                f"(every {stride}th slice, offset {offset})"
+            )
+
         if shuffle:
             random.shuffle(scene_info.train_cameras)
             random.shuffle(scene_info.test_cameras)
@@ -65,6 +86,7 @@ class Scene:
         # Set up some parameters
         self.vol_gt = scene_info.vol
         self.scanner_cfg = scene_info.scanner_cfg
+        self.is_zstack = self.scanner_cfg["mode"] == "slice"
         self.scene_scale = scene_info.scene_scale
         self.bbox = torch.stack(
             [

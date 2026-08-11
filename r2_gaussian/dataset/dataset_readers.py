@@ -13,6 +13,9 @@ from r2_gaussian.utils.graphics_utils import BasicPointCloud, fetchPly
 mode_id = {
     "parallel": 0,
     "cone": 1,
+    # Slice cameras use the orthographic CUDA projection.  The modality is
+    # retained separately on CameraInfo so rendering selects the focus model.
+    "slice": 0,
 }
 
 
@@ -30,6 +33,9 @@ class CameraInfo(NamedTuple):
     height: int
     mode: int
     scanner_cfg: dict
+    focal_depth: float = None
+    focus_sigma: float = None
+    is_zstack: bool = False
 
 
 class SceneInfo(NamedTuple):
@@ -38,6 +44,22 @@ class SceneInfo(NamedTuple):
     vol: torch.tensor
     scanner_cfg: dict
     scene_scale: float
+
+
+def _load_xyz_volume(path, scanner_cfg):
+    volume = np.load(path)
+    voxel_order = scanner_cfg.get("voxel_order", "xyz").lower()
+    if voxel_order == "zyx":
+        volume = volume.transpose(2, 1, 0)
+    elif voxel_order != "xyz":
+        raise ValueError(f"Unsupported voxel_order: {voxel_order}")
+    expected_shape = tuple(scanner_cfg["nVoxel"])
+    if volume.shape != expected_shape:
+        raise ValueError(
+            f"Volume shape {volume.shape} does not match nVoxel {expected_shape} "
+            f"after converting from {voxel_order.upper()} to XYZ"
+        )
+    return np.ascontiguousarray(volume)
 
 
 def readBlenderInfo(path, eval):
@@ -75,11 +97,17 @@ def readBlenderInfo(path, eval):
             np.array(meta_data["scanner"][key_to_scale]) * scene_scale
         ).tolist()
 
+    # Focus thicknesses are lengths and must follow the scene scaling too.
+    for key_to_scale in ["sigma_z", "focus_sigma"]:
+        if key_to_scale in meta_data["scanner"]:
+            meta_data["scanner"][key_to_scale] *= scene_scale
+
     cam_infos = readCTameras(meta_data, path, eval, scene_scale)
     train_cam_infos = cam_infos["train"]
     test_cam_infos = cam_infos["test"]
 
-    vol_gt = torch.from_numpy(np.load(meta_data["vol"])).float().cuda()
+    volume = _load_xyz_volume(meta_data["vol"], meta_data["scanner"])
+    vol_gt = torch.from_numpy(volume).float().cuda()
 
     scene_info = SceneInfo(
         train_cameras=train_cam_infos,
@@ -94,6 +122,12 @@ def readBlenderInfo(path, eval):
 def readCTameras(meta_data, source_path, eval=False, scene_scale=1.0):
     """Read camera info."""
     cam_cfg = meta_data["scanner"]
+    is_zstack = cam_cfg["mode"] == "slice"
+    zstack_volume = None
+    zstack_path = None
+    if is_zstack and "zstack" in meta_data:
+        zstack_path = osp.join(source_path, meta_data["zstack"])
+        zstack_volume = _load_xyz_volume(zstack_path, cam_cfg)
 
     if eval:
         splits = ["train", "test"]
@@ -114,22 +148,47 @@ def readCTameras(meta_data, source_path, eval=False, scene_scale=1.0):
             sys.stdout.flush()
 
             frame_info = meta_data["proj_" + split][i_split]
-            frame_angle = frame_info["angle"]
+            frame_angle = frame_info.get("angle", 0.0)
 
-            # CT 'transform_matrix' is a camera-to-world transform
-            c2w = angle2pose(cam_cfg["DSO"], frame_angle)  # c2w
-            # get the world-to-camera transform and set R, T
-            w2c = np.linalg.inv(c2w)
-            R = np.transpose(
-                w2c[:3, :3]
-            )  # R is stored transposed due to 'glm' in CUDA code
-            T = w2c[:3, 3]
+            if is_zstack:
+                # The RI stack is axis aligned: world X maps to image columns,
+                # world Y to rows, and each frame focuses at its world Z.
+                R = np.eye(3, dtype=np.float32)
+                T = np.zeros(3, dtype=np.float32)
+            else:
+                # CT 'transform_matrix' is a camera-to-world transform.
+                c2w = angle2pose(cam_cfg["DSO"], frame_angle)  # c2w
+                w2c = np.linalg.inv(c2w)
+                R = np.transpose(
+                    w2c[:3, :3]
+                )  # R is stored transposed due to 'glm' in CUDA code
+                T = w2c[:3, 3]
 
-            image_path = osp.join(source_path, frame_info["file_path"])
-            image = np.load(image_path) * scene_scale
+            if zstack_volume is not None:
+                slice_index = int(frame_info["slice_index"])
+                if not 0 <= slice_index < zstack_volume.shape[2]:
+                    raise IndexError(
+                        f"slice_index {slice_index} is outside z-stack depth "
+                        f"{zstack_volume.shape[2]}"
+                    )
+                image_path = zstack_path
+                # Volume arrays are XYZ, while images are indexed row/column
+                # (Y/X), hence the transpose.
+                image = zstack_volume[:, :, slice_index].T
+            else:
+                image_path = osp.join(source_path, frame_info["file_path"])
+                image = np.load(image_path)
+            # X-ray projections are line integrals and change with scene
+            # length scaling; slice intensities do not.
+            if not is_zstack:
+                image = image * scene_scale
             # Note, dDetector is [v, u] not [u, v]
-            FovX = np.arctan2(cam_cfg["sDetector"][1] / 2, cam_cfg["DSD"]) * 2
-            FovY = np.arctan2(cam_cfg["sDetector"][0] / 2, cam_cfg["DSD"]) * 2
+            if is_zstack:
+                FovX = np.pi / 2
+                FovY = np.pi / 2
+            else:
+                FovX = np.arctan2(cam_cfg["sDetector"][1] / 2, cam_cfg["DSD"]) * 2
+                FovY = np.arctan2(cam_cfg["sDetector"][0] / 2, cam_cfg["DSD"]) * 2
 
             mode = mode_id[cam_cfg["mode"]]
 
@@ -142,11 +201,29 @@ def readCTameras(meta_data, source_path, eval=False, scene_scale=1.0):
                 FovX=FovX,
                 image=image,
                 image_path=image_path,
-                image_name=osp.basename(image_path).split(".")[0],
+                image_name=(
+                    f"slice_{int(frame_info['slice_index']):04d}"
+                    if is_zstack
+                    else osp.basename(image_path).split(".")[0]
+                ),
                 width=cam_cfg["nDetector"][1],
                 height=cam_cfg["nDetector"][0],
                 mode=mode,
                 scanner_cfg=cam_cfg,
+                focal_depth=(
+                    float(frame_info["z"]) * scene_scale if is_zstack else None
+                ),
+                focus_sigma=(
+                    float(
+                        cam_cfg.get(
+                            "focus_sigma",
+                            cam_cfg.get("sigma_z", cam_cfg["dVoxel"][2]),
+                        )
+                    )
+                    if is_zstack
+                    else None
+                ),
+                is_zstack=is_zstack,
             )
             cam_infos[split].append(cam_info)
         sys.stdout.write("\n")

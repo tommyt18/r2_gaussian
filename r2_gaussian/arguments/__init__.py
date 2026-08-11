@@ -27,6 +27,8 @@ class ModelParams(ParamGroup):
         self.scale_min = 0.0005  # percent of volume size
         self.scale_max = 0.5  # percent of volume size
         self.eval = True
+        self.zstack_holdout = 0
+        self.zstack_holdout_offset = 0
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -59,6 +61,10 @@ class OptimizationParams(ParamGroup):
         self.rotation_lr_max_steps = 30_000
         self.lambda_dssim = 0.25
         self.lambda_tv = 0.05
+        # Slice stacks provide a measured intensity at every voxel.  Anchor the
+        # Gaussian voxelizer to those values so focus-image normalization
+        # cannot drift away from the reconstructed 3D intensity scale.
+        self.lambda_vol = 1.0
         self.tv_vol_size = 32
         self.density_min_threshold = 0.00001
         self.densification_interval = 100

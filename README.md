@@ -382,6 +382,87 @@ Flag to skip reconstructing the volume.
 
 You can find all trained models [here](https://drive.google.com/drive/folders/1HIvO7aS2gbp7Qx3ceHiRSNoAKKS_VnjU?usp=sharing). We report quantitative results on all datasets (synthetic, real, and SAX-NeRF datasets) [here](assets/results.md).
 
+### 3.4 Focus-aware z-stack rendering
+
+The renderer also supports the finite-thickness focus model from GaussianPile
+for parallel-beam cameras. Pass camera-space focal depths to `render`:
+
+```python
+zstack = torch.linspace(z_min, z_max, num_slices, device="cuda")
+result = render(
+    camera,
+    gaussians,
+    pipeline,
+    zstack=zstack,
+    focus_sigma=slice_spacing,
+)
+
+images = result["render"]              # [num_slices, 1, H, W]
+radii = result["radii"]                # maximum radius over the stack
+radii_per_slice = result["radii_per_slice"]
+```
+
+`zstack` values and `focus_sigma` use the scaled scene units and camera
+coordinate system. If `focus_sigma` is omitted for a stack with at least two
+slices, it defaults to the median adjacent slice spacing, following
+GaussianPile's Nyquist estimate. The legacy
+X-ray line-integral renderer is unchanged when `zstack` is omitted.
+
+For a TIFF stored as `ZYX`, prepare a complete focus-stack dataset with:
+
+```sh
+python scripts/prepare_zstack.py RI_time00h2m16s.tiff data/real_dataset/RI \
+  --xy-step 0.01 --z-step 0.03 --clip-min 36 --clip-max 79
+```
+
+The generated `vol_gt.npy` is stored as `XYZ`; `meta_data.json` records that
+axis order, the physical voxel spacing, scaled focal depths, and the axial
+focus sigma. Training consumes this single array directly—individual
+`proj_train/*.npy` files are only supported for backward compatibility. A
+slice dataset uses one focal plane per training iteration automatically, so
+no changes to `train.py` arguments are needed. If an initialization does not
+already exist, `initialize_pcd.py` samples occupied voxel centers directly
+from the z-stack instead of attempting an FDK reconstruction.
+
+Z-stack training also enables a local voxel-consistency term by default
+(`--lambda_vol 1.0`). This anchors the GaussianPile focus-rendering parameters
+to the measured 3D intensity scale; `--lambda_vol 0` disables it. Focus splats
+use the same peak-density opacity convention as the voxelizer, including the
+unit-integral axial PSF attenuation, so changing covariance cannot introduce
+the former determinant-dependent intensity gain. Initializers
+created by older revisions used unscaled voxel intensities. Create a corrected
+initializer without overwriting the old file, then pass it to training:
+
+```sh
+python initialize_pcd.py --data data/real_dataset/RI \
+  --output data/real_dataset/RI/init_RI_focus.npy --n_points 100000
+python train.py -s data/real_dataset/RI \
+  --ply_path data/real_dataset/RI/init_RI_focus.npy
+```
+
+For a leakage-free validation split, hold out every fourth focal plane. The
+same holdout arguments must be used for initialization and training:
+
+```sh
+python initialize_pcd.py --data data/real_dataset/RI \
+  --output data/real_dataset/RI/init_RI_holdout4.npy --n_points 100000 \
+  --zstack_holdout 4 --zstack_holdout_offset 0
+python train.py -s data/real_dataset/RI \
+  --ply_path data/real_dataset/RI/init_RI_holdout4.npy \
+  --zstack_holdout 4 --zstack_holdout_offset 0
+```
+
+For the 96-plane RI stack this assigns 72 planes to training and planes
+`0, 4, ..., 92` (24 planes) to validation. Held-out planes are excluded from
+both initializer sampling and voxel-consistency loss. `eval2d_test.yml` and
+the held-out fields in `eval3d.yml` report interpolation performance.
+
+For z-stacks, reported 2D PSNR/SSIM now use the original `[0, 1]` intensity
+scale. CT projection metrics retain their historical per-projection
+normalization. Full-volume evaluation and saving use spatially chunked
+voxelization to prevent the CUDA point/tile list from exhausting GPU memory
+after densification.
+
 ## 4. Generate your own data
 
 :exclamation: Our code supports both cone beam and parallel beam configurations.
